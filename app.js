@@ -424,11 +424,14 @@ async function scanFolderTree(rootId) {
   const root = await (await gfetch(`${API}/${rootId}?fields=id,name&supportsAllDrives=true`)).json();
   const folders = [{ id: root.id, name: root.name }], audio = [], images = [], lrc = [];
   let pending = [root.id];
+  // Varias consultas a Drive a la vez (antes iban de una en una): escanea mucho más rápido
   while (pending.length) {
-    const batch = pending.splice(0, 25);
-    const q = `(${batch.map(id => `'${id}' in parents`).join(' or ')}) and trashed=false`;
-    const files = await listAll(q, 'id,name,mimeType,size,parents,modifiedTime,fileExtension');
-    for (const f of files) {
+    const batches = [];
+    while (pending.length && batches.length < 4) batches.push(pending.splice(0, 25));
+    const results = await Promise.all(batches.map(batch => listAll(
+      `(${batch.map(id => `'${id}' in parents`).join(' or ')}) and trashed=false`,
+      'id,name,mimeType,size,parents,modifiedTime,fileExtension')));
+    for (const files of results) for (const f of files) {
       if (f.mimeType === 'application/vnd.google-apps.folder') { folders.push(f); pending.push(f.id); }
       else if (f.mimeType?.startsWith('image/')) images.push(f);
       else if (/\.lrc$/i.test(f.name)) lrc.push(f);
@@ -452,6 +455,8 @@ async function enrich(todo, raw) {
   const reRender = debounce(() => { buildLibrary(L.all); rerender(true); }, 900);
   const worker = async () => {
     while (todo.length && !stop) {
+      // Mientras una canción está cargando, la música tiene prioridad sobre la lectura de etiquetas
+      for (let w = 0; w < 20 && P.cur && !P.cur.demo && audio.readyState < 3 && !audio.paused; w++) await new Promise(r => setTimeout(r, 300));
       const t = todo.shift();
       try {
         const g = await readTags({ size: t.size, ext: t.ext, fetchRange: (a, b) => fetchRange(t.id, a, b) });
@@ -470,7 +475,7 @@ async function enrich(todo, raw) {
       done++; setScan(`Leyendo tu música ${done}/${total}`); reRender();
     }
   };
-  await Promise.all(Array.from({ length: 6 }, worker));
+  await Promise.all(Array.from({ length: 10 }, worker));
   buildLibrary(L.all); rerender(true); setScan('');
 }
 
@@ -847,7 +852,7 @@ onA('error', () => {
 // Al volver el internet, retoma donde se quedó
 window.addEventListener('online', () => { if (P.waitNet && P.needsLoad && P.cur) { P.waitNet = false; loadCurrent(true, P.resumeAt); } });
 
-const APP_VERSION = 'v11';
+const APP_VERSION = 'v12';
 /* ---------- Reproducción continua: vigilante de cortes y precarga de la siguiente canción ---------- */
 let wdT = -1, wdN = 0;
 setInterval(() => {
@@ -858,7 +863,7 @@ setInterval(() => {
   else wdN = 0;
   wdT = audio.currentTime;
   // Precarga la siguiente canción para que suene sin cortes (no en datos móviles con el ahorro activado)
-  if (audio.currentTime > 15 && P.prefetched !== t && auth.valid() && !(settings.cellSaver && onCell())) {
+  if (audio.currentTime > 8 && P.prefetched !== t && auth.valid() && !(settings.cellSaver && onCell())) {
     P.prefetched = t;
     const nx = P.queue[P.order[P.pos + 1]];
     if (nx && !nx.demo && !isDl(nx)) swPost({ type: 'prefetch', id: variantFor(nx, playQ()).id });
@@ -1988,7 +1993,13 @@ async function init() {
     const had = await loadCachedLibrary();
     restoreSession();
     if (!navigator.onLine) document.body.classList.add('offline');
-    else if (auth.valid()) scanDrive();
+    else if (auth.valid()) {
+      // La biblioteca guardada se muestra al instante; Drive se vuelve a revisar si pasaron más de 30 min,
+      // y unos segundos después, para que la primera canción arranque con toda la conexión
+      const age = Date.now() - (L.raw?.at || 0);
+      if (!had) scanDrive();
+      else if (age > 30 * 60000) setTimeout(() => { if (!scanning) scanDrive(); }, 6000);
+    }
     else if (!had) askReconnect('Conéctate a Google para cargar tu música.');
   } else { render(); showLogin(true); }
 }

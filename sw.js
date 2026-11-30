@@ -3,7 +3,7 @@
 // 2) Transmite el audio desde Google Drive en su calidad original: añade tu token a cada
 //    petición y deja pasar las peticiones "Range" para que puedas adelantar la canción sin descargarla completa.
 
-const VERSION = 'sonora-v11';
+const VERSION = 'sonora-v12';
 const AUDIO_CACHE = 'sonora-audio'; // descargas: nunca se borra al actualizar
 const SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'icons.js', 'tags.js', 'demo.js', 'config.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 
@@ -75,7 +75,9 @@ async function stream(id, req, e) {
   if (hit) return fromDownload(hit, req);
   const tmp = await (await caches.open(TMP)).match(tmpKey(id));
   if (tmp) return fromDownload(tmp, req);
-  if (e && u.searchParams.get('p') !== '0') e.waitUntil(fullFetch(id)); // guarda la canción completa en segundo plano
+  // Guarda la canción completa en segundo plano, pero 5 s después: así el inicio de la canción
+  // tiene toda la conexión y empieza a sonar antes
+  if (e && u.searchParams.get('p') !== '0' && !inflight.has(id)) e.waitUntil(new Promise(r => setTimeout(r, 5000)).then(() => fullFetch(id)));
   const go = token => {
     const h = new Headers({ Authorization: 'Bearer ' + token });
     let range = req.headers.get('range');
