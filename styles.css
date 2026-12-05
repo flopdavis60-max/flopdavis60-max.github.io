@@ -507,3 +507,11 @@ body.offline .scan-status{display:inline-block}
 .cv.smart i{position:absolute;width:58%;aspect-ratio:1;right:-9%;bottom:-6%;transform:rotate(22deg);background-size:cover;background-position:center;border-radius:6px;box-shadow:0 6px 18px rgba(0,0,0,.45)}
 .hdr .cv.smart b{font-size:clamp(18px,3vw,30px)}
 .lib-item .cv.smart b,.quick-item .cv.smart b{font-size:11px}
+
+/* Recién añadidas */
+.recent-day{font-size:18px;margin:22px 0 6px;padding:0 12px;display:flex;align-items:baseline;gap:8px}
+.recent-day small{font-size:13px;font-weight:400}
+.accent{color:var(--accent,#2ee6a6)}
+[data-nav]{position:relative}
+.nav-badge{font-style:normal;min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:var(--accent,#2ee6a6);color:#000;font-size:11px;font-weight:700;display:inline-flex;align-items:center;justify-content:center;margin-left:auto}
+.bottomnav .nav-badge{position:absolute;top:6px;left:calc(50% + 6px);margin:0}

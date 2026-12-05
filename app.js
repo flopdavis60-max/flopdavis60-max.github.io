@@ -203,7 +203,7 @@ function trackFromFile(f, folders, rule = {}) {
   let artist = null;
   const m = title.match(/^(.+?)\s+-\s+(.+)$/); if (m) { artist = m[1].trim(); title = m[2].trim(); }
   return {
-    id: f.id, file: f.name, ext, size: +f.size || 0, mod: f.modifiedTime, folderId: f.parents?.[0],
+    id: f.id, file: f.name, ext, size: +f.size || 0, mod: f.modifiedTime, added: f.createdTime || f.modifiedTime, folderId: f.parents?.[0],
     title, artist: artist || (!isRoot(gp) ? gp.name : null) || 'Artista desconocido',
     album: !isRoot(parent) ? parent.name : 'Sin álbum', trackNo, disc: 1, codec: ext.toUpperCase(),
   };
@@ -402,7 +402,7 @@ async function scanDrive() {
     const rule = folderRule();
     const [folders, audio, images, lrc = []] = rule.id ? await scanFolderTree(rule.id) : await Promise.all([
       listAll("mimeType='application/vnd.google-apps.folder' and trashed=false", 'id,name,parents'),
-      listAll("trashed=false and (mimeType contains 'audio/' or name contains '.flac' or name contains '.m4a' or name contains '.opus')", 'id,name,mimeType,size,parents,modifiedTime,fileExtension'),
+      listAll("trashed=false and (mimeType contains 'audio/' or name contains '.flac' or name contains '.m4a' or name contains '.opus')", 'id,name,mimeType,size,parents,modifiedTime,createdTime,fileExtension'),
       listAll("trashed=false and mimeType contains 'image/' and (name contains 'cover' or name contains 'folder' or name contains 'front' or name contains 'portada' or name contains 'album')", 'id,name,parents'),
       listAll("trashed=false and name contains '.lrc'", 'id,name,parents'),
     ]);
@@ -433,7 +433,7 @@ async function scanFolderTree(rootId) {
     while (pending.length && batches.length < 4) batches.push(pending.splice(0, 25));
     const results = await Promise.all(batches.map(batch => listAll(
       `(${batch.map(id => `'${id}' in parents`).join(' or ')}) and trashed=false`,
-      'id,name,mimeType,size,parents,modifiedTime,fileExtension')));
+      'id,name,mimeType,size,parents,modifiedTime,createdTime,fileExtension')));
     for (const files of results) for (const f of files) {
       if (f.mimeType === 'application/vnd.google-apps.folder') { folders.push(f); pending.push(f.id); }
       else if (f.mimeType?.startsWith('image/')) images.push(f);
@@ -866,7 +866,7 @@ onA('error', () => {
 // Al volver el internet, retoma donde se quedó
 window.addEventListener('online', () => { if (P.waitNet && P.needsLoad && P.cur) { P.waitNet = false; loadCurrent(true, P.resumeAt); } });
 
-const APP_VERSION = 'v13';
+const APP_VERSION = 'v14';
 /* ---------- Reproducción continua: vigilante de cortes y precarga de la siguiente canción ---------- */
 let wdT = -1, wdN = 0;
 setInterval(() => {
@@ -1075,7 +1075,7 @@ async function updateNowPlaying() {
   $('#plQuality').textContent = qv.lossless ? (qv.hires ? 'HI-RES' : 'LOSSLESS') : (qv.qShort || '');
   $('#plQuality').title = qv.qLong || '';
   $('#fpQuality').textContent = (qv.hires ? 'HI-RES · ' : qv.lossless ? 'LOSSLESS · ' : '') + (qv.qLong || '') + (isDl(t) ? ' · DESCARGADA' : '');
-  $('#fpFrom').textContent = P.ctx.startsWith('album:') ? t.album : P.ctx.startsWith('artist:') ? t.artist : P.ctx.startsWith('genre:') ? (L.genres?.get(P.ctx.slice(6))?.name || 'Género') : P.ctx.startsWith('decade:') ? (L.decades?.get(+P.ctx.slice(7))?.name || 'Década') : P.ctx === 'liked' ? 'Tus me gusta' : P.ctx.startsWith('playlist:') ? (playlists.find(p => 'playlist:' + p.id === P.ctx)?.name || 'Lista') : P.ctx === 'downloads' ? 'Descargas' : 'Tu biblioteca';
+  $('#fpFrom').textContent = P.ctx.startsWith('album:') ? t.album : P.ctx.startsWith('artist:') ? t.artist : P.ctx.startsWith('genre:') ? (L.genres?.get(P.ctx.slice(6))?.name || 'Género') : P.ctx.startsWith('decade:') ? (L.decades?.get(+P.ctx.slice(7))?.name || 'Década') : P.ctx === 'liked' ? 'Tus me gusta' : P.ctx.startsWith('playlist:') ? (playlists.find(p => 'playlist:' + p.id === P.ctx)?.name || 'Lista') : P.ctx === 'downloads' ? 'Descargas' : P.ctx === 'recent' ? 'Recién añadidas' : 'Tu biblioteca';
   updateLikeButtons(); updateMediaSession();
   if (LY.open && LY.track !== t) renderLyrics(t);
   document.title = `${t.title} · ${t.artist}`;
@@ -1114,6 +1114,7 @@ function ctxList(ctx) {
   if (ctx.startsWith('track:')) return [L.byId.get(ctx.slice(6))].filter(Boolean);
   if (ctx === 'liked') return [...liked].map(id => L.byId.get(id)).filter(Boolean).reverse();
   if (ctx === 'downloads') return L.tracks.filter(isDl);
+  if (ctx === 'recent') return recentTracks();
   if (ctx === 'all') return L.tracks;
   return [];
 }
@@ -1295,6 +1296,7 @@ const askConfirm = (title, text, ok) => dialog({ title, text, ok, danger: true }
 /* =========================================================
    Orden automático
    ========================================================= */
+const addedOf = t => t.added || t.mod || '';
 const TRACK_SORTS = { custom: 'Orden de la lista', recent: 'Agregadas recientemente', title: 'Título (A-Z)', artist: 'Artista', album: 'Álbum', duration: 'Duración', quality: 'Calidad' };
 const ALBUM_SORTS = { recent: 'Agregados recientemente', name: 'Nombre (A-Z)', artist: 'Artista', year: 'Año' };
 const ARTIST_SORTS = { count: 'Más canciones', name: 'Nombre (A-Z)' };
@@ -1302,7 +1304,7 @@ const byAlbum = (x, y) => x.album.localeCompare(y.album) || (x.disc - y.disc) ||
 function sortTracks(list, key) {
   const cmp = {
     title: (x, y) => x.title.localeCompare(y.title), artist: (x, y) => x.artist.localeCompare(y.artist) || byAlbum(x, y), album: byAlbum,
-    recent: (x, y) => (y.mod || '').localeCompare(x.mod || ''), duration: (x, y) => (y.duration || 0) - (x.duration || 0), quality: (x, y) => qscore(variantFor(y, settings.quality)) - qscore(variantFor(x, settings.quality)),
+    recent: (x, y) => addedOf(y).localeCompare(addedOf(x)), duration: (x, y) => (y.duration || 0) - (x.duration || 0), quality: (x, y) => qscore(variantFor(y, settings.quality)) - qscore(variantFor(x, settings.quality)),
   }[key];
   return cmp ? list.slice().sort(cmp) : list.slice();
 }
@@ -1497,7 +1499,7 @@ function renderHome() {
   const recentKeys = store.get('recent', []).map(k => L.albums.get(k)).filter(Boolean);
   const albums = sortedAlbums();
   const quickPl = playlists.slice(0, 3);
-  const quick = [...new Set([...recentKeys, ...albums])].slice(0, 7 - quickPl.length);
+  const quick = [...new Set([...recentKeys, ...albums])].slice(0, 6 - quickPl.length);
   const dlAlbums = albums.filter(a => a.tracks.some(isDl)).slice(0, 12);
   const artists = sortedArtists().slice(0, 12);
   const lossless = albums.filter(a => a.tracks.some(t => t.lossless)).slice(0, 12);
@@ -1506,6 +1508,7 @@ function renderHome() {
     <h1 class="greet">${greet}</h1>
     <div class="quick">
       <div class="quick-item" data-href="#/liked">${likedCover()}<b>Tus me gusta</b><button class="hover-play" data-play="liked">${icon('play')}</button></div>
+      <div class="quick-item" data-href="#/recent"><span class="cv ph" style="background-image:linear-gradient(135deg,#2ee6a6,#2a7bff)">${icon('clock')}</span><b>Recién añadidas</b><button class="hover-play" data-play="recent">${icon('play')}</button></div>
       ${quickPl.map(pl => `<div class="quick-item" data-href="#/playlist/${enc(pl.id)}">${plCover(pl)}<b>${esc(pl.name)}</b><button class="hover-play" data-play="playlist:${esc(pl.id)}">${icon('play')}</button></div>`).join('')}
       ${quick.map(al => `<div class="quick-item" data-href="#/album/${enc(al.key)}">${cv(al.key)}<b>${esc(al.title)}</b><button class="hover-play" data-play="album:${esc(al.key)}">${icon('play')}</button></div>`).join('')}
     </div>
@@ -1520,7 +1523,7 @@ function renderHome() {
     ${sortedDecades().length > 1 ? `<div class="section"><div class="section-head"><h2>Por década</h2><a href="#/library/genres">Mostrar todo</a></div><div class="row">${sortedDecades().map(decadeCard).join('')}</div></div>` : ''}
     ${playlists.length ? `<div class="section"><div class="section-head"><h2>Tus listas</h2><a href="#/library/playlists">Mostrar todo</a></div><div class="row">${playlists.slice(0, 14).map(playlistCard).join('')}</div></div>` : ''}
     ${dlAlbums.length ? `<div class="section"><div class="section-head"><h2>Disponible sin conexión</h2><a href="#/library/downloads">Mostrar todo</a></div><div class="row">${dlAlbums.map(albumCard).join('')}</div></div>` : ''}
-    <div class="section"><div class="section-head"><h2>Agregados recientemente</h2><a href="#/library/albums">Mostrar todo</a></div>
+    <div class="section"><div class="section-head"><h2>Agregados recientemente</h2><a href="#/recent">Mostrar todo</a></div>
       <div class="row">${albums.slice(0, 14).map(albumCard).join('')}</div></div>
     <div class="section"><div class="section-head"><h2>Tus artistas</h2><a href="#/library/artists">Mostrar todo</a></div>
       <div class="row">${artists.map(artistCard).join('')}</div></div>
@@ -1669,6 +1672,59 @@ function renderArtist(key) {
     <div class="page" style="padding-top:8px"><div class="section-head"><h2>Discografía</h2></div><div class="grid">${ar.albums.map(albumCard).join('')}</div></div>
   </div></div>`;
 }
+/* ---------- Recién añadidas: lo último que subiste a tu Drive, agrupado por fecha ---------- */
+const RECENT_MAX = 300;
+function recentTracks() { return L.tracks.slice().sort((x, y) => addedOf(y).localeCompare(addedOf(x))).slice(0, RECENT_MAX); }
+// Canciones nuevas desde la última vez que abriste esta pestaña (para el puntito en el menú)
+function newSinceSeen() {
+  const seen = store.get('recentSeen', null);
+  if (!seen) return 0;
+  let n = 0; for (const t of L.tracks) if (addedOf(t) > seen) n++;
+  return n;
+}
+function updateRecentBadge() {
+  const n = route.name === 'recent' ? 0 : newSinceSeen();
+  $$('[data-nav="recent"]').forEach(a => {
+    let b = a.querySelector('.nav-badge');
+    if (!n) { b?.remove(); return; }
+    if (!b) { b = document.createElement('em'); b.className = 'nav-badge'; a.appendChild(b); }
+    b.textContent = n > 99 ? '99+' : n;
+  });
+}
+function dayLabel(iso) {
+  if (!iso) return 'Antes';
+  const d = new Date(iso), now = new Date();
+  const days = Math.floor((new Date(now.getFullYear(), now.getMonth(), now.getDate()) - new Date(d.getFullYear(), d.getMonth(), d.getDate())) / 864e5);
+  if (days <= 0) return 'Hoy';
+  if (days === 1) return 'Ayer';
+  if (days < 7) return 'Esta semana';
+  if (d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear()) return 'Este mes';
+  const m = d.toLocaleDateString('es', { month: 'long', year: 'numeric' });
+  return m.charAt(0).toUpperCase() + m.slice(1);
+}
+function renderRecent() {
+  setTitle('Recién añadidas');
+  // Al abrir la pestaña, todo lo que ves cuenta como "visto"
+  const newest = L.tracks.reduce((m, t) => addedOf(t) > m ? addedOf(t) : m, '');
+  const seenBefore = store.get('recentSeen', null);
+  if (newest) store.set('recentSeen', newest);
+  const songs = recentTracks();
+  const color = [46, 180, 230];
+  const cover = `<span class="cv ph" style="background-image:linear-gradient(135deg,#2ee6a6,#2a7bff)">${icon('clock')}</span>`;
+  let body;
+  if (!L.tracks.length) body = loadingOrEmpty();
+  else {
+    const groups = [];
+    for (const t of songs) { const g = dayLabel(addedOf(t)); if (!groups.length || groups[groups.length - 1].g !== g) groups.push({ g, list: [] }); groups[groups.length - 1].list.push(t); }
+    const fresh = seenBefore ? songs.filter(t => addedOf(t) > seenBefore).length : 0;
+    body = `<div class="actions"><button class="play-btn" data-play="recent" data-play-btn="recent">${icon('play')}</button>${dlButton('recent')}
+      <span class="muted">${fresh ? `<b class="accent">${fresh} nuevas</b> desde tu última visita · ` : ''}las ${songs.length} últimas que agregaste</span></div>
+      ${groups.map(({ g, list }) => `<h2 class="recent-day">${esc(g)} <small class="muted">${list.length}</small></h2>${trackRows(list, { ctx: 'recent' })}`).join('')}`;
+  }
+  return `<div>${headerBlock({ coverHTML: cover, kind: 'Lista automática', title: 'Recién añadidas', color, sub: 'Lo último que subiste a tu Google Drive' })}
+  <div class="body-grad" style="background:linear-gradient(rgba(${color},.32),var(--panel) 260px)">${body}</div></div>`;
+}
+
 function renderLiked() {
   setTitle('Tus me gusta');
   const k = getSort('liked', 'custom');
@@ -1690,7 +1746,7 @@ async function tintHeader(key) {
 
 function setTitle(t) { $('#topTitle').textContent = t; }
 
-const VIEWS = { genre: k => renderSmart('genre', k), decade: k => renderSmart('decade', k), home: renderHome, search: renderSearch, library: renderLibrary, album: renderAlbum, artist: renderArtist, liked: renderLiked, playlist: renderPlaylist };
+const VIEWS = { genre: k => renderSmart('genre', k), decade: k => renderSmart('decade', k), home: renderHome, search: renderSearch, library: renderLibrary, album: renderAlbum, artist: renderArtist, liked: renderLiked, playlist: renderPlaylist, recent: renderRecent };
 function parseRoute() {
   const [, name = 'home', ...rest] = (location.hash || '#/home').split('/');
   route.name = VIEWS[name] ? name : 'home';
@@ -1703,7 +1759,7 @@ function render(keepScroll = false) {
   hydrate(view);
   view.scrollTop = keepScroll ? st : 0;
   $$('[data-nav]').forEach(a => a.classList.toggle('active', a.dataset.nav === route.name));
-  updatePlayState(); onScroll();
+  updateRecentBadge(); updatePlayState(); onScroll();
 }
 function rerender(soft = false) {
   renderSidebar();
@@ -1717,6 +1773,7 @@ function renderSidebar() {
   const items = sortedAlbums().slice(0, 150);
   el.innerHTML = `<div class="lib-item new-item" data-new-playlist><span class="cv ph" style="background:var(--panel-2)">${icon('plus')}</span><div><b>Crear lista</b><small>Nueva lista de reproducción</small></div></div>` +
     `<div class="lib-item" data-href="#/liked">${likedCover()}<div><b>Tus me gusta</b><small>Lista • ${liked.size} canciones</small></div></div>` +
+    `<div class="lib-item" data-href="#/recent"><span class="cv ph" style="background-image:linear-gradient(135deg,#2ee6a6,#2a7bff)">${icon('clock')}</span><div><b>Recién añadidas</b><small>Lista automática</small></div></div>` +
     playlists.map(pl => `<div class="lib-item" data-href="#/playlist/${enc(pl.id)}">${plCover(pl)}<div><b>${esc(pl.name)}</b><small>Lista • ${pl.ids.length} canciones</small></div></div>`).join('') +
     items.map(al => `<div class="lib-item" data-href="#/album/${enc(al.key)}">${cv(al.key)}<div><b>${esc(al.title)}</b><small>Álbum • ${esc(al.artist)}</small></div></div>`).join('');
   hydrate(el);
@@ -1757,6 +1814,7 @@ function playContext(ctx, shuffleIt = false) {
   else if (ctx === 'liked') list = sortTracks(ctxList('liked'), getSort('liked', 'custom'));
   else if (ctx.startsWith('playlist:')) list = sortTracks(ctxList(ctx), getSort('pl.' + ctx.slice(9), 'custom'));
   else if (ctx === 'downloads') list = sortTracks(ctxList(ctx), getSort('downloads', 'artist'));
+  else if (ctx === 'recent') list = recentTracks();
   else if (ctx === 'mix') { list = shuffled(L.tracks); }
   else if (ctx === 'lossless') list = shuffled(L.tracks.filter(t => t.lossless));
   else if (ctx === 'all') list = sortTracks(L.tracks, getSort('songs', 'artist'));
