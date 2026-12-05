@@ -92,8 +92,11 @@ const auth = {
       let n = 0; const t = setInterval(() => { if (window.google?.accounts?.oauth2) { clearInterval(t); res(); } else if (++n > 80) { clearInterval(t); rej(new Error('No se pudo cargar el inicio de sesión de Google. Revisa tu conexión.')); } }, 100);
     });
   },
+  // Solo se puede abrir la ventana de Google justo después de un clic o una tecla tuya
+  canAsk() { return !!window.SonoraNative || !navigator.userActivation || navigator.userActivation.isActive; },
   async request(prompt = '') {
     if (!CFG.GOOGLE_CLIENT_ID) throw new Error('Falta tu Client ID de Google en config.js (ver la guía).');
+    if (!this.canAsk()) throw new AuthError('Se necesita reconectar con Google');
     await this.waitGis();
     this.busy = true;
     return new Promise((res, rej) => {
@@ -446,7 +449,7 @@ async function manualScan() {
   if (mode === 'demo') return toast('En la demo no hay nada que escanear. Conecta tu Drive.');
   if (scanning) return toast('Ya estoy escaneando…');
   if (!navigator.onLine) return toast('Necesitas internet para escanear.');
-  if (!auth.valid()) { try { await auth.request(''); } catch (e) { return toast(e.message); } }
+  if (!auth.valid()) { try { await auth.request(''); } catch (e) { return e instanceof AuthError ? askReconnect('Toca para reconectar con Google y actualizar tu música.') : toast(e.message); } }
   toast('Buscando canciones nuevas…'); scanDrive();
 }
 
@@ -615,6 +618,10 @@ function playList(list, start = 0, ctx = '') {
   loadCurrent(true);
 }
 
+// ¿La canción ya está guardada en la copia temporal del service worker? (suena sin pedir acceso a Google)
+async function inTmp(id) {
+  try { return !!(await (await caches.open('sonora-tmp')).match(new URL('tmp/' + id, location.href).href)); } catch { return false; }
+}
 // Devuelve la fuente de audio de una canción: descargada (sin internet) o en streaming desde Drive
 async function srcFor(t) {
   const v = t.demo ? t : (dlVariant(t) || variantFor(t, playQ()));
@@ -626,7 +633,7 @@ async function srcFor(t) {
     else { const r = await (await caches.open(AUDIO_CACHE)).match(streamUrl(v.id)); src = URL.createObjectURL(typedBlob(await r.blob(), v.ext)); }
   } else {
     if (!navigator.onLine) throw new Error('offline');
-    if (!auth.valid()) await auth.request('');
+    if (!auth.valid() && !(await inTmp(v.id))) await auth.request('');
     await swReady;
     if (navigator.serviceWorker?.controller && !t.blobOnly) { swPost({ type: 'token', token: auth.token }); src = streamSrc(v); }
     else src = URL.createObjectURL(typedBlob(await (await gfetch(`${API}/${v.id}?alt=media&supportsAllDrives=true`)).blob(), v.ext));
@@ -655,13 +662,14 @@ async function loadCurrent(autoplay, at = 0, hops = 0) {
     toast('Sin conexión: esta canción no está descargada. Sonará cuando vuelva el internet.');
     return;
   }
-  P.cur = t; P.needsLoad = false; P.waitNet = false;
+  const seq = P.loadSeq = (P.loadSeq || 0) + 1;
+  P.cur = t; P.needsLoad = false; P.waitNet = false; P.reloads = P.reloadsFor === t ? (P.reloads || 0) : 0; P.reloadsFor = t;
   P.playing = t.demo ? t : (dlVariant(t) || variantFor(t, playQ()));
   updateNowPlaying(); markPlaying(); renderQueue(); saveSession();
   if (P.ctx.startsWith('album:')) pushRecent(P.ctx.slice(6));
   try {
     const { src, v } = await srcFor(t);
-    if (P.cur !== t) return; // el usuario cambió de canción mientras cargaba
+    if (P.cur !== t || seq !== P.loadSeq) return; // cambiaste de canción (o se pidió dos veces) mientras cargaba
     P.playing = v;
     setSrc(audio, src, t.demo);
     audio.volume = userVol();
@@ -671,7 +679,13 @@ async function loadCurrent(autoplay, at = 0, hops = 0) {
     if (nx?.demo) setTimeout(() => renderDemoAudio(nx), 400); // prepara la siguiente
   } catch (e) {
     P.needsLoad = true; P.resumeAt = at;
-    if (e instanceof AuthError || /popup|Google|sesi/i.test(e.message)) askReconnect('Conéctate a Google para reproducir.');
+    if (e instanceof AuthError || /popup|Google|sesi/i.test(e.message)) {
+      for (let k = P.pos + 1; k < P.order.length; k++) {
+        const nx = P.queue[P.order[k]];
+        if (isDl(nx) || await inTmp(variantFor(nx, playQ()).id)) { P.pos = k; return loadCurrent(autoplay, 0, hops + 1); }
+      }
+      askReconnect('Toca para reconectar con Google y seguir escuchando.');
+    }
     else if (e.message === 'offline') { P.waitNet = autoplay; toast('Sin conexión. Sonará cuando vuelva el internet.'); }
     else toast('No se pudo cargar la canción.');
   }
@@ -836,7 +850,7 @@ onA('error', () => {
     for (let k = P.pos + 1; k < P.order.length; k++) if (isDl(P.queue[P.order[k]])) { toast('Sin conexión: sigo con tus descargas.'); P.pos = k; return loadCurrent(true); }
     toast('Sin conexión. La música seguirá cuando vuelva el internet.'); updatePlayState(); return;
   }
-  if (!auth.valid()) { P.needsLoad = true; P.resumeAt = at; askReconnect('Tu sesión de Google expiró.'); return; }
+  if (!auth.valid()) { P.resumeAt = at; return loadCurrent(true, at); } // loadCurrent decide sin abrir ventanas
   const code = audio.error?.code, t = P.cur, v = P.playing || t;
   // Corte de red momentáneo: retomar en el mismo punto en vez de saltar la canción
   if (t && code === 2 && (t.netRetry || 0) < 3) { t.netRetry = (t.netRetry || 0) + 1; toast('Reconectando…'); return loadCurrent(true, at); }
@@ -852,21 +866,33 @@ onA('error', () => {
 // Al volver el internet, retoma donde se quedó
 window.addEventListener('online', () => { if (P.waitNet && P.needsLoad && P.cur) { P.waitNet = false; loadCurrent(true, P.resumeAt); } });
 
-const APP_VERSION = 'v12';
+const APP_VERSION = 'v13';
 /* ---------- Reproducción continua: vigilante de cortes y precarga de la siguiente canción ---------- */
 let wdT = -1, wdN = 0;
 setInterval(() => {
   const t = P.cur;
   if (!t || t.demo || audio.paused || DJ.mixing || !navigator.onLine || P.needsLoad) { wdN = 0; wdT = audio.currentTime; return; }
   // Si la música quedó trabada 20 s (sin avanzar y sin que tú la pausaras), se reconecta sola en el mismo punto
-  if (Math.abs(audio.currentTime - wdT) < 0.01) { if (++wdN >= 4) { wdN = 0; console.warn('Sonora: reproducción trabada, reconectando'); loadCurrent(true, audio.currentTime); } }
-  else wdN = 0;
+  if (Math.abs(audio.currentTime - wdT) < 0.01) {
+    wdN++;
+    // Tiene datos pero se quedó quieta: basta con darle "play" de nuevo
+    if (audio.readyState >= 3) { if (wdN >= 2) { wdN = 0; audio.play().catch(() => { }); } }
+    // Sin datos durante 20 s: reconectar en el mismo punto (máximo 2 veces por canción, luego cargarla completa)
+    else if (wdN >= 4) {
+      wdN = 0; P.reloads = (P.reloads || 0) + 1;
+      console.warn('Sonora: reproducción trabada, reconectando');
+      if (P.reloads > 2 && !t.blobOnly) t.blobOnly = true;
+      if (P.reloads <= 4) loadCurrent(true, audio.currentTime || P.resumeAt || 0);
+    }
+  } else wdN = 0;
   wdT = audio.currentTime;
   // Precarga la siguiente canción para que suene sin cortes (no en datos móviles con el ahorro activado)
   if (audio.currentTime > 8 && P.prefetched !== t && auth.valid() && !(settings.cellSaver && onCell())) {
     P.prefetched = t;
-    const nx = P.queue[P.order[P.pos + 1]];
-    if (nx && !nx.demo && !isDl(nx)) swPost({ type: 'prefetch', id: variantFor(nx, playQ()).id });
+    for (const k of [1, 2]) {
+      const nx = P.queue[P.order[P.pos + k]];
+      if (nx && !nx.demo && !isDl(nx)) swPost({ type: 'prefetch', id: variantFor(nx, playQ()).id });
+    }
   }
 }, 5000);
 // Al cambiar entre WiFi y datos móviles, avisar si cambia la calidad (se aplica desde la próxima canción)
@@ -881,13 +907,16 @@ try { navigator.connection?.addEventListener('change', netChanged); } catch { }
 setInterval(netChanged, 15000);
 // PC: renovar el acceso a Google aprovechando un clic tuyo, antes de que venza (así no se corta la música)
 if (!window.SonoraNative) {
-  let lastRenew = 0;
-  const renew = () => {
+  // Solo con un clic en Sonora, cuando quedan menos de 10 min, y una sola vez por cada acceso:
+  // si cierras la ventana no vuelve a aparecer. Escribir en el buscador no la abre.
+  let renewedFor = 0;
+  const renew = ev => {
     if (mode !== 'drive' || !auth.token || auth.busy) return;
-    if (auth.exp - Date.now() > 20 * 60000 || Date.now() - lastRenew < 120000) return;
-    lastRenew = Date.now(); auth.request('').catch(() => { });
+    if (ev.target?.closest?.('input, textarea, select')) return;
+    if (auth.exp - Date.now() > 10 * 60000 || renewedFor === auth.exp) return;
+    renewedFor = auth.exp; auth.request('').catch(() => { });
   };
-  addEventListener('pointerdown', renew, true); addEventListener('keydown', renew, true);
+  addEventListener('pointerdown', renew, true);
 }
 // Diagnóstico del último error de reproducción (se ve en Ajustes)
 let lastPlayErr = '';
@@ -1826,7 +1855,11 @@ function toast(msg, action, fn, ms = 3500) {
   if (action) t.querySelector('button').onclick = () => { t.classList.remove('show'); fn(); };
   t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), action ? 9000 : ms);
 }
+let lastAskAt = 0;
 function askReconnect(msg) {
+  updatePlayState();
+  if (Date.now() - lastAskAt < 15 * 60000) return; // ya te avisé hace poco
+  lastAskAt = Date.now();
   toast(msg, 'Reconectar', async () => {
     try { await auth.request(''); if (P.needsLoad) loadCurrent(true, P.resumeAt); else scanDrive(); }
     catch (e) { toast(e.message); }

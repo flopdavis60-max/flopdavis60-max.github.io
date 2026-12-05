@@ -3,7 +3,7 @@
 // 2) Transmite el audio desde Google Drive en su calidad original: añade tu token a cada
 //    petición y deja pasar las peticiones "Range" para que puedas adelantar la canción sin descargarla completa.
 
-const VERSION = 'sonora-v12';
+const VERSION = 'sonora-v13';
 const AUDIO_CACHE = 'sonora-audio'; // descargas: nunca se borra al actualizar
 const SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'icons.js', 'tags.js', 'demo.js', 'config.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 
@@ -17,15 +17,16 @@ self.addEventListener('activate', e => {
   })());
 });
 
-let TOKEN = null;
+let TOKEN = null, prefetchQ = Promise.resolve();
 self.addEventListener('message', e => {
   if (e.data?.type === 'token') TOKEN = e.data.token;
-  else if (e.data?.type === 'prefetch' && e.data.id) e.waitUntil(fullFetch(e.data.id));
+  // Precarga de las siguientes canciones: de una en una, para no quitarle conexión a la que suena
+  else if (e.data?.type === 'prefetch' && e.data.id) e.waitUntil(prefetchQ = prefetchQ.then(() => fullFetch(e.data.id)));
 });
 
 /* Copia temporal de las canciones que suenan (y de la siguiente): la música sigue aunque se corte
    la conexión o venza el acceso a Google, y el navegador no corta streams largos. */
-const TMP = 'sonora-tmp', TMP_MAX = 3, CHUNK = 4 * 1024 * 1024;
+const TMP = 'sonora-tmp', TMP_MAX = 4, CHUNK = 4 * 1024 * 1024;
 const tmpKey = id => new URL('tmp/' + id, self.registration.scope).href;
 const inflight = new Map();
 function fullFetch(id) {
@@ -90,6 +91,12 @@ async function stream(id, req, e) {
   let token = TOKEN || (TOKEN = await tokenFromDB());
   let r = await go(token);
   if (r.status === 401) { const t2 = await tokenFromDB(); if (t2 && t2 !== token) { TOKEN = t2; r = await go(t2); } }
+  // Venció el acceso a Google a mitad de canción: si la copia completa se estaba guardando, esperarla y seguir desde ahí
+  if (r.status === 401 || r.status === 403) {
+    if (inflight.has(id)) await inflight.get(id);
+    const t = await (await caches.open(TMP)).match(tmpKey(id));
+    if (t) return fromDownload(t, req);
+  }
   // iPhone (WebKit) no reproduce si el tipo llega como "application/octet-stream": se corrige con la extensión
   const want = u.searchParams.get('t') || '';
   if (r.ok && want && !/^(audio|video)\//.test(r.headers.get('content-type') || '')) {
